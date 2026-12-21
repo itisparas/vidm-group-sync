@@ -15,6 +15,9 @@ Install Python 3 from [python.org](https://www.python.org/downloads/windows/) or
 ```powershell
 $env:VIDM_PASSWORD = '...'      # or leave it out and type the password when asked
 
+# Check the login first: changes nothing
+py vidm_add_groups.py --host vidm.example.com --username admin --check
+
 # Dry run: changes nothing, shows what would happen
 py vidm_add_groups.py --host vidm.example.com --username admin GROUP-A GROUP-B
 py vidm_add_groups.py --host vidm.example.com --username admin --file groups.txt
@@ -36,6 +39,9 @@ py vidm_add_groups.py --host vidm.example.com --username admin --file groups.txt
 ```sh
 export VIDM_PASSWORD='...'      # or leave it out and type the password when asked
 
+# Check the login first: changes nothing
+./vidm_add_groups.py --host vidm.example.com --username admin --check
+
 # Dry run: changes nothing, shows what would happen
 ./vidm_add_groups.py --host vidm.example.com --username admin GROUP-A GROUP-B
 ./vidm_add_groups.py --host vidm.example.com --username admin --file groups.txt
@@ -53,6 +59,7 @@ export VIDM_PASSWORD='...'      # or leave it out and type the password when ask
 | `--directory` | Directory name. Default `Philip Morris AD` |
 | `--ou` | Name of the OU whose group DN gets the groups. Default `Security` |
 | `--base-dn` | The full group DN, if `--ou` does not identify exactly one |
+| `--check` | Only check that the login works and the directory is found, then exit. Exit code 0 if both are fine, 2 if not |
 | `--apply` | Save and sync. Without it, the run is a dry run |
 | `--no-sync` | With `--apply`: save only |
 | `--ignore-safeguards` | Let the sync run even if vIDM's sync safeguards would stop it |
@@ -93,9 +100,10 @@ Login, the directory list and the sync use calls that the Aria workflows already
 
 So for the first run:
 
-1. Run a dry run with `--dump` and one known group name.
-2. Check that the report is right, and that `out/planned-profile-*.json` differs from `out/profile-*.json` only by the new group.
-3. Then run with `--apply --no-sync`, check the sync settings in the console, and sync.
+1. Run with `--check` to confirm the account and the directory name.
+2. Run a dry run with `--dump` and one known group name.
+3. Check that the report is right, and that `out/planned-profile-*.json` differs from `out/profile-*.json` only by the new group.
+4. Then run with `--apply --no-sync`, check the sync settings in the console, and sync.
 
 If the dry run stops with an error about the profile layout, the dumped files show what vIDM really returns.
 

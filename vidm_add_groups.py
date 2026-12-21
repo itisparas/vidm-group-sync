@@ -3,6 +3,7 @@
 
   vidm_add_groups.py --host vidm.example.com --username admin GROUP [GROUP ...]
   vidm_add_groups.py --host vidm.example.com --username admin --file groups.txt --apply
+  vidm_add_groups.py --host vidm.example.com --username admin --check
 
 Without --apply nothing is changed: the tool only reports what it would do.
 With --apply it saves all new groups in one request, then runs one directory sync.
@@ -391,6 +392,8 @@ def parse(argv):
     parser.add_argument('--directory', default='Philip Morris AD', help='directory name (default: %(default)s)')
     parser.add_argument('--ou', default='Security', help='name of the OU whose group DN gets the groups (default: %(default)s)')
     parser.add_argument('--base-dn', help='the full group DN, when --ou does not identify exactly one')
+    parser.add_argument('--check', action='store_true',
+                        help='only check that the login works and the directory is found, then exit. Changes nothing')
     parser.add_argument('--apply', action='store_true', help='save the changes and sync. Without it, this is a dry run')
     parser.add_argument('--no-sync', action='store_true', help='with --apply: save only, do not start a sync')
     parser.add_argument('--ignore-safeguards', action='store_true', help='let the sync run even if vIDM\'s sync safeguards would stop it')
@@ -413,7 +416,13 @@ def run(args):
     stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
     vidm = Vidm(args.host, context)
     vidm.login(args.username, os.environ.get('VIDM_PASSWORD') or getpass.getpass(f'Password for {args.username}: '))
+    if args.check:
+        print(f'Login OK: {args.username} on {vidm.base}')
     directory = vidm.directory_id(args.directory)
+    if args.check:
+        print(f'Directory OK: "{args.directory}" (id {directory})')
+        print('Nothing was read from the sync settings, and nothing was changed.')
+        return 0
 
     if args.restore:
         try:

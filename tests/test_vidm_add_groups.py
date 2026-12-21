@@ -269,6 +269,17 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.run_tool('--restore', backup, '--apply')[0], 0)
         self.assertEqual(self.state['profile'], profile())
 
+    def test_check_only_logs_in_and_finds_the_directory(self):
+        code, text = self.run_tool('--check')
+        self.assertEqual((code, self.state['searches'], self.state['puts'], self.state['syncs']), (0, 0, 0, []))
+        self.assertIn('Login OK', text)
+        self.assertIn('Directory OK: "Philip Morris AD"', text)
+        self.assertIn('Directory "Nope" not found', self.run_tool('--check', '--directory', 'Nope')[1])
+        tool.os.environ['VIDM_PASSWORD'] = 'wrong'
+        code, text = self.run_tool('--check')
+        self.assertEqual(code, 2)
+        self.assertIn('Login gave no session token', text)
+
     def test_errors(self):
         self.assertIn('Directory "Nope" not found', self.run_tool('x', '--directory', 'Nope')[1])
         self.assertIn('Expected exactly one group DN', self.run_tool('x', '--ou', 'Nope')[1])
