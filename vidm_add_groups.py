@@ -325,10 +325,31 @@ def save_json(path, data):
     return path
 
 
+def read_text(path):
+    """A text file as str. Reads UTF-8 with or without a BOM, and UTF-16 with a BOM, as Windows tools write them."""
+    try:
+        data = Path(path).read_bytes()
+        utf16 = data.startswith((b'\xff\xfe', b'\xfe\xff'))
+        return data.decode('utf-16' if utf16 else 'utf-8-sig')
+    except OSError as err:
+        raise Problem(f'Cannot read {path}: {err.strerror or err}') from None
+    except UnicodeDecodeError:
+        raise Problem(f'{path} is not UTF-8 or UTF-16 text. Save it again as UTF-8.') from None
+
+
+def command():
+    """How this tool was started, for commands shown to the user."""
+    script = sys.argv[0] or 'vidm_add_groups.py'
+    if ' ' in script:
+        script = f'"{script}"'
+    # On Windows a .py file is not always runnable by its name alone.
+    return f'py {script}' if sys.platform == 'win32' else script
+
+
 def wanted_names(args):
     found = list(args.names)
     if args.file:
-        for line in Path(args.file).read_text(encoding='utf-8').splitlines():
+        for line in read_text(args.file).splitlines():
             line = line.strip()
             if line and not line.startswith('#'):
                 found.append(line)
@@ -395,7 +416,10 @@ def run(args):
     directory = vidm.directory_id(args.directory)
 
     if args.restore:
-        backup = json.loads(Path(args.restore).read_text(encoding='utf-8'))
+        try:
+            backup = json.loads(read_text(args.restore))
+        except ValueError:
+            raise Problem(f'{args.restore} is not a JSON file.') from None
         if not args.apply:
             print(f'Dry run: would put {args.restore} back as the sync profile of "{args.directory}". Add --apply to do it.')
             return 0
@@ -438,8 +462,8 @@ def run(args):
             damage = lost(profile, vidm.profile(directory), result['add'], target)
             if damage:
                 raise Problem('The save did not give the expected result:\n  ' + '\n  '.join(damage) +
-                              f'\nNo sync was started. To put the old settings back:\n  {sys.argv[0]} --host {args.host} '
-                              f'--username {args.username} --restore {out / f"profile-backup-{stamp}.json"} --apply')
+                              f'\nNo sync was started. To put the old settings back:\n  {command()} --host {args.host} '
+                              f'--username {args.username} --restore "{out / f"profile-backup-{stamp}.json"}" --apply')
             if args.no_sync:
                 sync_note = 'not started (--no-sync)'
             else:
@@ -455,6 +479,10 @@ def run(args):
 
 
 def main(argv=None):
+    # A Windows console, or output sent to a file, may not be able to show every character in a group name.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(errors='backslashreplace')
     try:
         return run(parse(argv))
     except Problem as err:

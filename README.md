@@ -8,7 +8,32 @@ It finds each group by name under the group DN, ticks the new ones, saves once, 
 
 It needs Python 3 and nothing else. The account must be a System Domain administrator.
 
+### Windows
+
+Install Python 3 from [python.org](https://www.python.org/downloads/windows/) or with `winget install Python.Python.3.13`. Then, in PowerShell, from the folder that holds the tool:
+
+```powershell
+$env:VIDM_PASSWORD = '...'      # or leave it out and type the password when asked
+
+# Dry run: changes nothing, shows what would happen
+py vidm_add_groups.py --host vidm.example.com --username admin GROUP-A GROUP-B
+py vidm_add_groups.py --host vidm.example.com --username admin --file groups.txt
+
+# Save and sync
+py vidm_add_groups.py --host vidm.example.com --username admin --file groups.txt --apply
 ```
+
+- If `py` is not found, use `python` in its place.
+- In Command Prompt, set the password with `set VIDM_PASSWORD=...` instead. The other commands are the same.
+- The password stays set until the window is closed. To remove it sooner: `Remove-Item Env:VIDM_PASSWORD`.
+- Put quotes around a group name that contains spaces: `"Group With Spaces"`.
+- The exit code is in `$LASTEXITCODE` (PowerShell) or `%ERRORLEVEL%` (Command Prompt).
+- `groups.txt` can be saved from Notepad or written by PowerShell: UTF-8, with or without a BOM, and UTF-16 are all read.
+- Python on Windows trusts the certificates in the Windows certificate store. If the company's CA is installed there, `--ca-bundle` is not needed.
+
+### macOS and Linux
+
+```sh
 export VIDM_PASSWORD='...'      # or leave it out and type the password when asked
 
 # Dry run: changes nothing, shows what would happen
@@ -18,6 +43,8 @@ export VIDM_PASSWORD='...'      # or leave it out and type the password when ask
 # Save and sync
 ./vidm_add_groups.py --host vidm.example.com --username admin --file groups.txt --apply
 ```
+
+### Options
 
 `groups.txt` holds one group name per line. Names must match exactly; upper and lower case do not matter.
 
@@ -31,6 +58,7 @@ export VIDM_PASSWORD='...'      # or leave it out and type the password when ask
 | `--ignore-safeguards` | Let the sync run even if vIDM's sync safeguards would stop it |
 | `--trust-profile` | Save even when the selected-group counts in the profile cannot be confirmed (see Safety) |
 | `--dump` | Also save vIDM's raw answers in `out/` |
+| `--out` | Folder for backups and dumps. Default `out` |
 | `--restore FILE --apply` | Put a saved sync profile back |
 | `--ca-bundle FILE`, `--insecure` | For a vIDM certificate that this machine does not trust |
 
@@ -74,7 +102,8 @@ If the dry run stops with an error about the profile layout, the dumped files sh
 ## Tests
 
 ```
-python3 -m unittest discover tests
+py -m unittest discover tests         # Windows
+python3 -m unittest discover tests    # macOS and Linux
 ```
 
 They run against a small imitation of vIDM, so they check the tool's logic, not vIDM's behaviour.

@@ -226,6 +226,20 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual((code, self.state['puts'], self.state['syncs']), (0, 1, []))
         self.assertIn('Added: 1', text)
 
+    def test_names_file_as_windows_tools_write_it(self):
+        # Notepad writes UTF-8 with a BOM, Windows PowerShell 5 writes UTF-16, both with CRLF line ends.
+        for encoding in ('utf-8-sig', 'utf-16'):
+            names = Path(self.folder.name) / f'names-{encoding}.txt'
+            names.write_bytes('sec-new\r\nSec-Other\r\n'.encode(encoding))
+            code, text = self.run_tool('--file', str(names))
+            self.assertEqual(code, 0, text)
+            self.assertIn('Would add: 2', text)
+
+    def test_unreadable_names_file(self):
+        code, text = self.run_tool('--file', str(Path(self.folder.name) / 'missing.txt'))
+        self.assertEqual(code, 2)
+        self.assertIn('Cannot read', text)
+
     def test_server_without_name_filter(self):
         self.state['filter'] = False
         code, text = self.run_tool('sec-new', 'Sec-Other', 'ghost')
