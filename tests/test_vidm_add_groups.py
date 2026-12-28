@@ -114,6 +114,73 @@ class Plan(unittest.TestCase):
             tool.group_info({'something': 'else'})
 
 
+KEEP = ['App Cloud User EU', 'x-clouduser-1', 'Workload Deletion A', 'WorkloadDeletionCloudUser']
+JUNK = ['junk-1', 'junk-2', 'Cloud', 'User Workload']
+TEXTS = ['Cloud User', 'CloudUser', 'Workload Deletion', 'WorkloadDeletion', 'WorkloadDeletionCloudUser']
+FLAGS = [part for text in TEXTS for part in ('--remove-all-except', text)]
+# A group whose OU matches but whose own name does not, and a matching group that the nested PAM group DN owns.
+IN_OU = entry('plain', 'OU=CloudUser,' + SEC)
+IN_PAM = entry('pam CloudUser', PAM)
+
+
+def flooded(whole=False):
+    """The profile after the whole Security OU was selected: either every group is listed, or only the DN is ticked."""
+    data = profile()
+    section = data['identityGroupInfo'][SEC]
+    if whole:
+        section.update(mappedGroupData=[], numSelected=9, selected=True)
+    else:
+        section['mappedGroupData'] = [entry(name, selected=True) for name in KEEP + JUNK] + [dict(IN_OU, selected=True)]
+        section['numSelected'] = 9
+    return data
+
+
+def everything():
+    return [entry(name) for name in KEEP + JUNK] + [IN_OU, IN_PAM]
+
+
+def key(name, base=SEC):
+    return ','.join(tool.split_dn(f'CN={name},{base}'))
+
+
+class Remove(unittest.TestCase):
+    def search(self, text):
+        return [e for e in everything() if text.lower() in e['mappedGroup']['groupName'].lower()]
+
+    def test_listed_groups_are_filtered_by_name_only(self):
+        info = flooded()['identityGroupInfo']
+        kept, extra = tool.keepers(info, SEC, TEXTS, self.fail)  # no search when the groups are listed
+        self.assertEqual(([e['mappedGroup']['groupName'] for e in kept], extra), (KEEP, []))
+
+    def test_whole_group_dn_is_rebuilt_from_searches(self):
+        info = flooded(whole=True)['identityGroupInfo']
+        kept, extra = tool.keepers(info, SEC, TEXTS, self.search)
+        self.assertEqual(kept, [])
+        self.assertEqual(sorted(e['mappedGroup']['groupName'] for e in extra), sorted(KEEP))  # each once, none from PAM
+
+    def test_strip_touches_only_the_target(self):
+        for whole in (False, True):
+            before = flooded(whole)
+            kept, extra = tool.keepers(before['identityGroupInfo'], SEC, TEXTS, self.search)
+            after = tool.strip(before, SEC, kept, extra)
+            self.assertEqual(before, flooded(whole))  # the input is not changed
+            info = after['identityGroupInfo']
+            self.assertEqual(info[PAM], before['identityGroupInfo'][PAM])
+            self.assertEqual(tool.selected_dns(info, SEC), {key(name) for name in KEEP})
+            self.assertEqual((info[SEC]['numSelected'], info[SEC]['selected']), (4, False))
+            self.assertEqual(tool.removal_damage(before, after, SEC, {key(name) for name in KEEP}), [])
+
+    def test_removal_damage(self):
+        keep = {key(name) for name in KEEP}
+        self.assertIn('5 groups still selected', tool.removal_damage(flooded(), flooded(), SEC, keep)[0])
+        whole = tool.removal_damage(flooded(True), flooded(True), SEC, keep)
+        self.assertIn('still marked as selected', whole[0])
+        self.assertIn('4 groups to keep', whole[1])
+        bad = tool.strip(flooded(), SEC, [entry(name, selected=True) for name in KEEP], [])
+        bad['identityGroupInfo'][PAM]['mappedGroupData'] = []
+        self.assertIn('another group DN: ' + PAM, tool.removal_damage(flooded(), bad, SEC, keep)[0])
+
+
 class FakeVidm(BaseHTTPRequestHandler):
     state = None
 
@@ -141,7 +208,8 @@ class FakeVidm(BaseHTTPRequestHandler):
             return self.reply(state['profile'])
         if self.path.endswith('/d1/syncprofile/sync'):
             state['polls'] += 1
-            return self.reply({'syncRunning': state['polls'] < 2, 'hasAlerts': False, 'numberAlerts': 0})
+            running = state['busy'] or (bool(state['syncs']) and state['polls'] < 2)
+            return self.reply({'syncRunning': running, 'hasAlerts': False, 'numberAlerts': 0})
         self.reply({}, 404)
 
     def do_POST(self):
@@ -151,7 +219,8 @@ class FakeVidm(BaseHTTPRequestHandler):
         if '/d1/directorygroups' in self.path:
             state['searches'] += 1
             term = self.path.split('groupName=')[-1].lower() if state['filter'] else ''
-            found = [e for e in AD if term in e['mappedGroup']['groupName'].lower()]
+            term = term.replace('+', ' ').replace('%20', ' ')
+            found = [e for e in state['ad'] if term in e['mappedGroup']['groupName'].lower()]
             return self.reply({'identityGroupInfo': {body['searchDns'][0]: {'mappedGroupData': found}}})
         if self.path.endswith('/d1/syncprofile/sync'):
             state['syncs'].append(body)
@@ -164,13 +233,16 @@ class FakeVidm(BaseHTTPRequestHandler):
         new = self.body()
         if state['lossy']:  # a server that drops what it was not sent in full
             new['identityGroupInfo'][PAM]['mappedGroupData'] = []
+        if state.get('sticky'):  # a server that keeps what it already had, whatever it is sent
+            new = state['profile']
         state['profile'] = new
         self.reply(new)
 
 
 class EndToEnd(unittest.TestCase):
     def setUp(self):
-        self.state = {'profile': profile(), 'polls': 0, 'searches': 0, 'syncs': [], 'puts': 0, 'filter': True, 'lossy': False}
+        self.state = {'profile': profile(), 'polls': 0, 'searches': 0, 'syncs': [], 'puts': 0, 'filter': True, 'lossy': False,
+                      'busy': False, 'ad': AD}
         FakeVidm.state = self.state
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), FakeVidm)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -212,7 +284,7 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.selected(PAM), ['pam-old'])
         self.assertIn('Added: 2', text)
         self.assertIn('1 listed, vIDM count 1:  ' + SEC, text)
-        self.assertIn('Sync: started, and no longer running. Alerts: 0', text)
+        self.assertRegex(text, r'Sync: started, and no longer running after \d+ seconds\. Alerts: 0')
         self.assertEqual(json.loads(next(Path(self.folder.name).glob('profile-backup-*.json')).read_text()), profile())
         # A second run finds nothing to do, and neither saves nor syncs.
         code, text = self.run_tool('sec-new', 'Sec-Other', '--apply')
@@ -225,6 +297,16 @@ class EndToEnd(unittest.TestCase):
         code, text = self.run_tool('--file', str(names), '--apply', '--no-sync')
         self.assertEqual((code, self.state['puts'], self.state['syncs']), (0, 1, []))
         self.assertIn('Added: 1', text)
+
+    def test_searches_run_together_once_per_name(self):
+        wanted = [f'ghost-{n}' for n in range(40)] + ['sec-new']
+        for workers in ('1', '8'):
+            self.state['searches'] = 0
+            code, text = self.run_tool(*wanted, '--workers', workers)
+            self.assertEqual(self.state['searches'], 41)
+            self.assertIn('Would add: 1', text)
+            self.assertIn('Not found: 40', text)
+            self.assertIn('Searched for 41 names', text)
 
     def test_server_without_name_filter(self):
         self.state['filter'] = False
@@ -254,6 +336,76 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.selected(PAM), [])  # without --apply the restore is a dry run too
         self.assertEqual(self.run_tool('--restore', backup, '--apply')[0], 0)
         self.assertEqual(self.state['profile'], profile())
+
+    def test_remove_dry_run_then_apply(self):
+        self.state['profile'] = flooded()
+        code, text = self.run_tool(*FLAGS)
+        self.assertEqual((code, self.state['puts'], self.state['searches']), (0, 0, 0), text)
+        self.assertIn('Would keep: 4', text)
+        self.assertIn('Would remove: 5', text)
+        self.assertEqual(len(next(Path(self.folder.name).glob('remove-*.txt')).read_text().splitlines()), 5)
+        code, text = self.run_tool(*FLAGS, '--apply', '--no-sync')
+        self.assertEqual((code, self.state['puts'], self.state['syncs']), (0, 1, []), text)
+        self.assertEqual(self.selected(), sorted(KEEP))
+        self.assertEqual(self.selected(PAM), ['pam-old'])
+        # A second run finds nothing to remove.
+        code, text = self.run_tool(*FLAGS, '--apply')
+        self.assertEqual((code, self.state['puts'], self.state['syncs']), (0, 1, []), text)
+        self.assertIn('nothing to remove', text)
+
+    def test_remove_when_whole_group_dn_is_ticked(self):
+        self.state['profile'], self.state['ad'] = flooded(whole=True), everything()
+        code, text = self.run_tool(*FLAGS)
+        self.assertEqual((code, self.state['puts']), (0, 0), text)
+        self.assertIn('Would keep: 4', text)
+        self.assertIn('Would remove: every other group', text)
+        code, text = self.run_tool(*FLAGS, '--apply')
+        self.assertEqual((code, self.state['puts'], self.state['syncs']), (0, 1, [{'ignoreSafeguards': False}]), text)
+        self.assertEqual(self.selected(), sorted(KEEP))
+        self.assertFalse(self.state['profile']['identityGroupInfo'][SEC]['selected'])
+        self.assertEqual(self.state['profile']['identityGroupInfo'][PAM], profile()['identityGroupInfo'][PAM])
+
+    def test_remove_refuses(self):
+        self.state['profile'] = flooded()
+        self.assertIn('every group would be removed', self.run_tool('--remove-all-except', 'nothing-has-this', '--apply')[1])
+        self.assertIn('cannot be combined', self.run_tool(*FLAGS, 'sec-new')[1])
+        self.state['busy'] = True
+        self.assertIn('a directory sync is running', self.run_tool(*FLAGS, '--apply')[1])
+        self.state['busy'] = False
+        self.state['profile']['identityGroupInfo'][SEC]['numSelected'] = 95000  # the list is only a part
+        self.assertIn('would refuse to save, because the list of groups to keep is cut short', self.run_tool(*FLAGS)[1])
+        for more in ((), ('--trust-profile',)):  # no override: a group missing from the keep list would be removed
+            self.assertIn('is cut short', self.run_tool(*FLAGS, '--apply', *more)[1])
+        self.assertEqual(self.state['puts'], 0)
+
+    def test_remove_refuses_a_search_at_the_limit(self):
+        self.state['profile'] = flooded(whole=True)
+        self.state['ad'] = everything() + [entry(f'CloudUser-{n}') for n in range(tool.SEARCH_LIMIT)]
+        code, text = self.run_tool(*FLAGS, '--apply', '--trust-profile')
+        self.assertEqual((code, self.state['puts']), (2, 0))
+        self.assertIn("which is vIDM's limit", text)
+
+    def test_remove_trust_profile_covers_other_group_dns_only(self):
+        self.state['profile'] = flooded()
+        del self.state['profile']['identityGroupInfo'][PAM]['numSelected']
+        self.assertEqual(self.run_tool(*FLAGS, '--apply', '--no-sync')[0], 2)
+        self.assertEqual(self.run_tool(*FLAGS, '--apply', '--no-sync', '--trust-profile')[0], 0)
+        self.assertEqual(self.selected(), sorted(KEEP))
+
+    def test_remove_reports_when_the_sync_outlasts_the_wait(self):
+        self.state['profile'] = flooded()
+        self.state['polls'] = -10 ** 6  # the sync never ends
+        code, text = self.run_tool(*FLAGS, '--apply', '--sync-timeout', '0')
+        self.assertEqual(code, 0, text)
+        self.assertIn('changes saved', text)
+        self.assertIn('Sync: not confirmed. The sync is still running', text)
+
+    def test_remove_that_does_not_stick_stops_before_sync(self):
+        self.state['profile'], self.state['sticky'] = flooded(), True
+        code, text = self.run_tool(*FLAGS, '--apply')
+        self.assertEqual((code, self.state['syncs']), (2, []))
+        self.assertIn('5 groups still selected, but should be removed', text)
+        self.assertIn('--restore', text)
 
     def test_errors(self):
         self.assertIn('Directory "Nope" not found', self.run_tool('x', '--directory', 'Nope')[1])

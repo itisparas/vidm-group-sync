@@ -4,11 +4,15 @@
   vidm_add_groups.py --host vidm.example.com --username admin GROUP [GROUP ...]
   vidm_add_groups.py --host vidm.example.com --username admin --file groups.txt --apply
 
+  vidm_add_groups.py --host vidm.example.com --username admin --remove-all-except "Cloud User" --remove-all-except CloudUser
+
 Without --apply nothing is changed: the tool only reports what it would do.
 With --apply it saves all new groups in one request, then runs one directory sync.
+--remove-all-except deselects every group under the group DN whose name contains none of the given texts.
 The password comes from VIDM_PASSWORD or a prompt. Uses only the standard library.
 """
 import argparse
+import concurrent.futures
 import copy
 import datetime
 import getpass
@@ -224,6 +228,74 @@ def lost(before, after, additions, target):
     return problems
 
 
+# ---------------------------------------------------------------- removing
+
+def dn_key(entry):
+    return ','.join(split_dn(entry['mappedGroup']['dn']))
+
+
+def matches(entry, texts):
+    """True when one of the texts is part of one of the group's names. The rest of the DN is not looked at."""
+    return any(text.lower() in name for name in names(entry) for text in texts)
+
+
+def keepers(info, target, texts, search):
+    """The groups to keep under the target, as (already listed as selected, found by search only).
+
+    Listed groups are kept when a name contains one of the texts. When the whole group DN is ticked, every group
+    in it counts as selected although few or none are listed, so matching groups are also searched for.
+    """
+    listed = [entry for entry in info[target].get('mappedGroupData') or [] if entry.get('selected')]
+    kept = [entry for entry in listed if matches(entry, texts)]
+    known, extra = {dn_key(entry) for entry in kept}, []
+    if info[target].get('selected'):
+        for text in texts:
+            for entry in search(text):
+                # A group in a nested group DN, such as the PAM OU, belongs to that one.
+                if matches(entry, texts) and dn_key(entry) not in known and owner(entry['mappedGroup']['dn'], list(info)) == target:
+                    known.add(dn_key(entry))
+                    extra.append(entry)
+    return kept, extra
+
+
+def strip(profile, target, kept, extra):
+    """A copy of the profile where the target lists only the groups to keep. No other group DN changes."""
+    updated = copy.deepcopy(profile)
+    section = group_info(updated)[target]
+    data = copy.deepcopy(kept)
+    for entry in extra:
+        new = copy.deepcopy(entry)
+        new['selected'] = True
+        new['mappedGroup'].setdefault('groupBaseDN', target)
+        data.append(new)
+    section['mappedGroupData'] = data
+    if section.get('selected'):
+        section['selected'] = False
+    if isinstance(section.get('numSelected'), int):
+        section['numSelected'] = len(data)
+    return updated
+
+
+def removal_damage(before, after, target, keep):
+    """What a removing save got wrong: any change outside the target, or a target that is not exactly the keep list."""
+    problems = []
+    old, new = group_info(before), group_info(after)
+    problems += [f'group DN added: {base}' for base in new if base not in old]
+    problems += [f'group DN removed: {base}' for base in old if base not in new]
+    for base in old:
+        if base in new and base != target and (selected_dns(old, base) != selected_dns(new, base)
+                                               or bool(old[base].get('selected')) != bool(new[base].get('selected'))):
+            problems.append(f'the selection changed under another group DN: {base}')
+    if target in new:
+        now = selected_dns(new, target)
+        if new[target].get('selected'):
+            problems.append(f'the whole group DN is still marked as selected: {target}')
+        for title, dns in (('still selected, but should be removed', now - keep), ('to keep, but no longer selected', keep - now)):
+            if dns:
+                problems.append(f'{len(dns)} groups {title}, for example: ' + ' | '.join(sorted(dns)[:3]))
+    return problems
+
+
 # ---------------------------------------------------------------- talking to vIDM
 
 class Vidm:
@@ -280,6 +352,10 @@ class Vidm:
         return self.call('POST', f'{API}/{directory}/directorygroups?{query}', {'searchDns': [base]},
                          accept='application/json, */*', content_type=MEDIA + 'ops.groupquery+json')
 
+    def sync_running(self, directory):
+        status = self.call('GET', f'{API}/{directory}/syncprofile/sync', accept=MEDIA + 'directory.sync.status+json')
+        return bool(status.get('syncRunning'))
+
     def sync(self, directory, ignore_safeguards, wait_seconds, pause=10):
         """Start one directory sync and wait until it is no longer running. Returns the last status."""
         path = f'{API}/{directory}/syncprofile/sync'
@@ -300,9 +376,17 @@ class Searcher:
 
     def __init__(self, vidm, directory, base, dump=None):
         self.vidm, self.directory, self.base, self.dump = vidm, directory, base, dump
-        self.warnings = []
+        self.warnings, self.cache = [], {}
+
+    def prefetch(self, wanted, workers):
+        """Run the searches for all names now, several at a time. Later lookups of these names cost nothing."""
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            self.cache.update(zip(wanted, pool.map(self.fetch, wanted)))
 
     def __call__(self, name):
+        return self.cache[name] if name in self.cache else self.fetch(name)
+
+    def fetch(self, name):
         reply = self.vidm.search(self.directory, self.base, name)
         if self.dump:
             save_json(self.dump / f'search-{safe(name)}.json', reply)
@@ -364,6 +448,9 @@ def report(result, target, applied, sync_note, warnings, before):
 def parse(argv):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('names', nargs='*', metavar='GROUP', help='group name, matched exactly (upper or lower case does not matter)')
+    parser.add_argument('--remove-all-except', action='append', metavar='TEXT',
+                        help='instead of adding: deselect every group under the group DN whose name does not contain TEXT '
+                             '(upper or lower case does not matter). Repeat for more texts')
     parser.add_argument('--file', help='text file with one group name per line; lines starting with # are ignored')
     parser.add_argument('--host', required=True, help='vIDM host name or https:// address')
     parser.add_argument('--username', required=True, help='System Domain administrator')
@@ -373,6 +460,7 @@ def parse(argv):
     parser.add_argument('--apply', action='store_true', help='save the changes and sync. Without it, this is a dry run')
     parser.add_argument('--no-sync', action='store_true', help='with --apply: save only, do not start a sync')
     parser.add_argument('--ignore-safeguards', action='store_true', help='let the sync run even if vIDM\'s sync safeguards would stop it')
+    parser.add_argument('--workers', type=int, default=8, help='group searches to run at the same time (default: %(default)s)')
     parser.add_argument('--sync-timeout', type=int, default=1800, help='seconds to wait for the sync (default: %(default)s)')
     parser.add_argument('--trust-profile', action='store_true',
                         help='save even when the selected-group counts in the profile cannot be confirmed')
@@ -404,6 +492,11 @@ def run(args):
         print(f'Restored {args.restore}.')
         return 0
 
+    if args.remove_all_except:
+        if args.names or args.file:
+            raise Problem('--remove-all-except cannot be combined with group names or --file.')
+        return run_remove(args, vidm, directory, out, stamp)
+
     wanted = wanted_names(args)
     profile = vidm.profile(directory)
     if args.dump:
@@ -411,6 +504,9 @@ def run(args):
     info = group_info(profile)
     target = find_target(info, args.base_dn, args.ou)
     searcher = Searcher(vidm, directory, target, out / f'dump-{stamp}' if args.dump else None)
+    started = time.monotonic()
+    searcher.prefetch(wanted, args.workers)
+    print(f'Searched for {len(wanted)} names in {time.monotonic() - started:.0f} seconds.')
     result = plan(info, target, wanted, searcher)
     warnings, sync_note, applied = list(searcher.warnings), None, False
     doubts = incomplete(info)
@@ -444,14 +540,118 @@ def run(args):
                 sync_note = 'not started (--no-sync)'
             else:
                 print('Saved. Starting one sync and waiting for it to finish...')
+                started = time.monotonic()
                 status = vidm.sync(directory, args.ignore_safeguards, args.sync_timeout)
-                sync_note = (f'started, and no longer running. Alerts: {status.get("numberAlerts", "unknown")}. '
+                sync_note = (f'started, and no longer running after {time.monotonic() - started:.0f} seconds. Alerts: {status.get("numberAlerts", "unknown")}. '
                              'Check the sync log in the vIDM console for the result')
     elif args.apply:
         sync_note = 'not started, because nothing was added'
 
     report(result, target, applied, sync_note, warnings, counts(info))
     return 1 if result['missing'] or result['ambiguous'] or result['other'] else 0
+
+
+def run_remove(args, vidm, directory, out, stamp):
+    texts = [text.strip() for text in args.remove_all_except if text.strip()]
+    if not texts:
+        raise Problem('--remove-all-except needs a text that is not empty.')
+    profile = vidm.profile(directory)
+    if args.dump:
+        print(f'Raw sync profile saved to {save_json(out / f"profile-{stamp}.json", profile)}')
+    info = group_info(profile)
+    target = find_target(info, args.base_dn, args.ou)
+    whole = bool(info[target].get('selected'))
+    searcher = Searcher(vidm, directory, target, out / f'dump-{stamp}' if args.dump else None)
+    kept, extra = keepers(info, target, texts, searcher)
+    keep = {dn_key(entry) for entry in kept + extra}
+    listed = selected_dns(info, target)
+    remove = sorted(listed - keep)
+    before = counts(info)
+
+    # Reasons why the saved profile could be wrong. --trust-profile overrides these.
+    doubts = [doubt for doubt in incomplete(info) if not doubt.startswith(target + ':')]
+    # Reasons why the keep list is known to be cut short. Nothing overrides these: a group missing from it is removed.
+    short = list(searcher.warnings)
+    count, stated = before[target]
+    if not whole and stated is None:
+        doubts.append(f'{target}: vIDM states no count of selected groups, so the list of {count} cannot be checked')
+    elif not whole and stated != count:
+        short.append(f'{target}: vIDM says {stated} groups are selected, but lists {count}')
+    warnings = []
+    if whole:
+        warnings.append(f'The profile marks the whole group DN as selected: {target}. The tool takes that to mean "sync every '
+                        'group in it". It will clear that mark and list only the groups to keep, which it found by searching '
+                        'for each text. Check that the list below is complete: a group missing from it will be removed.')
+
+    keep_file = out / f'keep-{stamp}.txt'
+    keep_file.parent.mkdir(parents=True, exist_ok=True)
+    keep_file.write_text(''.join(entry['mappedGroup']['dn'] + '\n' for entry in kept + extra), encoding='utf-8')
+    remove_file = out / f'remove-{stamp}.txt'
+    remove_file.write_text(''.join(dn + '\n' for dn in remove), encoding='utf-8')
+
+    updated, applied, sync_note = strip(profile, target, kept, extra), False, None
+    if not keep:
+        raise Problem(f'No group under {target} has a name containing any of the texts, so every group would be removed. '
+                      'Nothing was saved.')
+    if not whole and not remove:
+        sync_note = 'not started, because there is nothing to remove'
+    elif not args.apply:
+        print(f'Dry run: the profile that would be saved is in {save_json(out / f"planned-profile-{stamp}.json", updated)}')
+        if short:
+            warnings.append('--apply would refuse to save, because the list of groups to keep is cut short:\n  '
+                            + '\n  '.join(short))
+        if doubts and not args.trust_profile:
+            warnings.append('--apply would refuse to save:\n  ' + '\n  '.join(doubts))
+    elif short:
+        raise Problem('Nothing was saved, because the list of groups to keep is cut short, and a group missing from it '
+                      'would be removed:\n  ' + '\n  '.join(short) +
+                      '\nRun a dry run with --dump and check the saved answers. --trust-profile does not override this.')
+    elif doubts and not args.trust_profile:
+        raise Problem('Nothing was saved, because the list of groups to keep may be incomplete:\n  ' + '\n  '.join(doubts) +
+                      '\nCompare with the console. If the lists are complete, run again with --trust-profile.')
+    elif vidm.sync_running(directory):
+        raise Problem('Nothing was saved, because a directory sync is running. Wait until it ends, then run again.')
+    else:
+        backup = save_json(out / f'profile-backup-{stamp}.json', profile)
+        print(f'Backup of the current profile: {backup}')
+        vidm.save(directory, updated)
+        applied = True
+        damage = removal_damage(profile, vidm.profile(directory), target, keep)
+        if damage:
+            raise Problem('The save did not give the expected result:\n  ' + '\n  '.join(damage) +
+                          f'\nNo sync was started. To put the old settings back:\n  {sys.argv[0]} --host {args.host} '
+                          f'--username {args.username} --restore {backup} --apply')
+        if args.no_sync:
+            sync_note = 'not started (--no-sync). The groups leave vIDM only when a sync runs'
+        else:
+            print('Saved. Starting one sync and waiting for it to finish...')
+            try:
+                status = vidm.sync(directory, args.ignore_safeguards, args.sync_timeout)
+                sync_note = (f'started, and no longer running. Alerts: {status.get("numberAlerts", "unknown")}. '
+                             'Check the sync log in the vIDM console for the result')
+            except Problem as err:  # the save is done, so still give the report
+                sync_note = f'not confirmed. {err}'
+
+    print(f'\n===== Removal report ({"changes saved" if applied else "dry run, nothing changed"}) =====')
+    print(f'Group DN: {target}')
+    print('Keeping groups whose name contains one of: ' + ', '.join(f'"{text}"' for text in texts))
+    print('Selected groups before this run (compare with the console):')
+    for base, (count, stated) in before.items():
+        print(f'  {count} listed, vIDM count {"not given" if stated is None else stated}:  {base}')
+    print(f'\n{"Kept" if applied else "Would keep"}: {len(keep)}  (full list: {keep_file})')
+    for entry in (kept + extra)[:200]:
+        print(f'  {entry["mappedGroup"]["dn"]}')
+    if len(keep) > 200:
+        print(f'  ... and {len(keep) - 200} more')
+    if whole:
+        print(f'\n{"Removed" if applied else "Would remove"}: every other group under the group DN')
+    else:
+        print(f'\n{"Removed" if applied else "Would remove"}: {len(remove)}  (full list: {remove_file})')
+    if sync_note:
+        print(f'\nSync: {sync_note}')
+    for warning in warnings:
+        print(f'\nWARNING: {warning}')
+    return 0
 
 
 def main(argv=None):
