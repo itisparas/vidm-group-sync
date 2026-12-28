@@ -62,6 +62,7 @@ export VIDM_PASSWORD='...'      # or leave it out and type the password when ask
 | `--check` | Only check that the login works and the directory is found, then exit. Exit code 0 if both are fine, 2 if not |
 | `--apply` | Save and sync. Without it, the run is a dry run |
 | `--no-sync` | With `--apply`: save only |
+| `--workers N` | Group searches to run at the same time. Default 8. Use 1 to search one by one |
 | `--ignore-safeguards` | Let the sync run even if vIDM's sync safeguards would stop it |
 | `--trust-profile` | Save even when the selected-group counts in the profile cannot be confirmed (see Safety) |
 | `--dump` | Also save vIDM's raw answers in `out/` |
@@ -80,6 +81,27 @@ export VIDM_PASSWORD='...'      # or leave it out and type the password when ask
 | Skipped, more than one group has this name | Listed with their DNs, none added |
 
 The exit code is 0 when every name was added or already there, 1 when some names were skipped for another reason, and 2 on an error.
+
+## Removing groups
+
+`--remove-all-except TEXT` deselects every group under the group DN whose name contains none of the texts. Repeat it for more texts. Upper and lower case do not matter. Only the group's own name is compared, not the OUs in its DN.
+
+```
+# Dry run: writes out/keep-*.txt and out/remove-*.txt, changes nothing
+./vidm_add_groups.py --host vidm.example.com --username admin --dump \
+    --remove-all-except "Cloud User" --remove-all-except CloudUser
+
+# Save without syncing, check the console, then sync
+./vidm_add_groups.py --host vidm.example.com --username admin \
+    --remove-all-except "Cloud User" --remove-all-except CloudUser --apply --no-sync
+```
+
+- Only the one group DN changes. Other group DNs, such as the PAM OU, are sent back as they were.
+- If the profile lists every selected group, the list is cut down to the ones to keep. `out/remove-*.txt` names the rest.
+- If the profile ticks the whole group DN instead, the tool clears that tick and lists the groups to keep, which it finds by searching for each text. A group that the search misses will be removed, so check `out/keep-*.txt`. A search that returns 1000 groups may be cut short, and stops `--apply`. `--trust-profile` does not override that.
+- It refuses to save when nothing would be kept, when vIDM states more selected groups than it lists, or while a sync is running.
+- After the save it reads the profile again. If the group DN does not hold exactly the keep list, or anything else changed, it stops before the sync and prints the restore command.
+- The groups leave vIDM, with their entitlements, only when a sync runs. A removal this large can trip vIDM's sync safeguards: `--ignore-safeguards` lets it through. It can also take longer than `--sync-timeout`.
 
 ## Safety
 
