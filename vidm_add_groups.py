@@ -167,6 +167,8 @@ def plan(info, target, wanted, search):
     """
     result = {'add': [], 'existing': [], 'other': [], 'missing': [], 'ambiguous': []}
     chosen = set()
+    # Worked out once, not for each name: a group DN can hold tens of thousands of selected groups.
+    selected = {base: selected_dns(info, base) for base in info}
     for name in wanted:
         hits = {}
         for entry in search(name):
@@ -183,9 +185,9 @@ def plan(info, target, wanted, search):
         base = owner(dn, list(info))
         if base != target:
             # For example a group in a nested OU that is its own group DN in vIDM.
-            there = bool(base) and key in selected_dns(info, base)
+            there = bool(base) and key in selected[base]
             result['other'].append((name, dn, base, there))
-        elif key in selected_dns(info, target) or key in chosen:
+        elif key in selected[target] or key in chosen:
             result['existing'].append((name, dn))
         else:
             chosen.add(key)
@@ -198,16 +200,19 @@ def merge(profile, target, additions):
     updated = copy.deepcopy(profile)
     section = group_info(updated)[target]
     data = section.setdefault('mappedGroupData', [])
+    listed = {}  # the first entry for each DN, found once and not for each new group
+    for item in data:
+        listed.setdefault(tuple(split_dn(item['mappedGroup']['dn'])), item)
     for _, entry in additions:
-        key = split_dn(entry['mappedGroup']['dn'])
-        present = next((item for item in data if split_dn(item['mappedGroup']['dn']) == key), None)
-        if present:
-            present['selected'] = True
+        key = tuple(split_dn(entry['mappedGroup']['dn']))
+        if key in listed:
+            listed[key]['selected'] = True
             continue
         new = copy.deepcopy(entry)
         new['selected'] = True
         new['mappedGroup'].setdefault('groupBaseDN', target)
         data.append(new)
+        listed[key] = new
     if isinstance(section.get('numSelected'), int):
         section['numSelected'] = sum(1 for item in data if item.get('selected'))
     return updated
@@ -537,6 +542,8 @@ def parse(argv):
     parser.add_argument('--no-sync', action='store_true', help='with --apply: save only, do not start a sync')
     parser.add_argument('--ignore-safeguards', action='store_true', help='let the sync run even if vIDM\'s sync safeguards would stop it')
     parser.add_argument('--workers', type=int, default=8, help='group searches to run at the same time (default: %(default)s)')
+    parser.add_argument('--timeout', type=int, default=60,
+                        help='seconds to wait for vIDM to answer one request, such as the save (default: %(default)s)')
     parser.add_argument('--sync-timeout', type=int, default=1800, help='seconds to wait for the sync (default: %(default)s)')
     parser.add_argument('--trust-profile', action='store_true',
                         help='save even when the selected-group counts in the profile cannot be confirmed')
@@ -554,7 +561,7 @@ def run(args):
         context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
     out = Path(args.out)
     stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
-    vidm = Vidm(args.host, context)
+    vidm = Vidm(args.host, context, args.timeout)
     try:
         return work(args, vidm, out, stamp)
     finally:

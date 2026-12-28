@@ -123,6 +123,26 @@ IN_OU = entry('plain', 'OU=CloudUser,' + SEC)
 IN_PAM = entry('pam CloudUser', PAM)
 
 
+class Scale(unittest.TestCase):
+    def test_many_names_against_a_large_profile(self):
+        # 2000 new names against 30000 selected groups: seconds when each list is read once, hours when
+        # it is read again for each name.
+        data = profile()
+        section = data['identityGroupInfo'][SEC]
+        section['mappedGroupData'] = [entry(f'old-{n}', selected=True) for n in range(30000)]
+        section['numSelected'] = 30000
+        wanted = [f'new-{n}' for n in range(2000)] + ['old-7']
+        calls = []
+        real = tool.split_dn
+        tool.split_dn = lambda dn: calls.append(1) or real(dn)
+        self.addCleanup(setattr, tool, 'split_dn', real)
+        result = tool.plan(data['identityGroupInfo'], SEC, wanted, lambda name: [entry(name)])
+        merged = tool.merge(data, SEC, result['add'])
+        self.assertEqual((len(result['add']), len(result['existing'])), (2000, 1))
+        self.assertEqual(merged['identityGroupInfo'][SEC]['numSelected'], 32000)
+        self.assertLess(len(calls), 200000)
+
+
 def flooded(whole=False):
     """The profile after the whole Security OU was selected: either every group is listed, or only the DN is ticked."""
     data = profile()
@@ -342,6 +362,15 @@ class EndToEnd(unittest.TestCase):
         code, text = self.run_tool('sec-new', '--workers', '1')
         self.assertEqual(code, 2)
         self.assertIn('directorygroups', text)
+
+    def test_timeout_option_reaches_the_connection(self):
+        seen = []
+        real = tool.Vidm.__init__
+        tool.Vidm.__init__ = lambda vidm, host, context, timeout=60: seen.append(timeout) or real(vidm, host, context, timeout)
+        self.addCleanup(setattr, tool.Vidm, '__init__', real)
+        self.run_tool('--check')
+        self.run_tool('--check', '--timeout', '600')
+        self.assertEqual(seen, [60, 600])
 
     def test_server_without_name_filter(self):
         self.state['filter'] = False

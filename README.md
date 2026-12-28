@@ -63,6 +63,8 @@ export VIDM_PASSWORD='...'      # or leave it out and type the password when ask
 | `--apply` | Save and sync. Without it, the run is a dry run |
 | `--no-sync` | With `--apply`: save only |
 | `--workers N` | Group searches to run at the same time. Default 8. Use 1 to search one by one |
+| `--timeout N` | Seconds to wait for vIDM to answer one request. Default 60. Raise it if the save of a large profile times out |
+| `--sync-timeout N` | Seconds to wait for the sync to finish. Default 1800 |
 | `--ignore-safeguards` | Let the sync run even if vIDM's sync safeguards would stop it |
 | `--trust-profile` | Save even when the selected-group counts in the profile cannot be confirmed (see Safety) |
 | `--dump` | Also save vIDM's raw answers in `out/` |
