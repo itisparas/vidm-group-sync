@@ -13,16 +13,18 @@ With --apply it saves all new groups in one request, then runs one directory syn
 The password comes from VIDM_PASSWORD or a prompt. Uses only the standard library.
 """
 import argparse
+import base64
 import concurrent.futures
 import copy
 import datetime
 import getpass
+import http.client
 import json
 import os
 import ssl
 import sys
+import threading
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -32,6 +34,7 @@ MEDIA = 'application/vnd.vmware.horizon.manager.connector.management.'
 GROUPS = MEDIA + 'directory.sync.profile.groups+json'
 NAME_FIELDS = ('groupName', 'horizonName', 'name', 'displayName')
 SEARCH_LIMIT = 1000  # vIDM returns at most this many groups for one search
+TRIES = 4  # for a request that is safe to send again
 
 
 class Problem(Exception):
@@ -300,12 +303,47 @@ def removal_damage(before, after, target, keep):
 # ---------------------------------------------------------------- talking to vIDM
 
 class Vidm:
+    """Each thread keeps one connection to vIDM open and sends all its requests over it.
+
+    Opening a connection for every request uses up a local port each time. On a long list of names Windows
+    then runs out of ports and fails with WinError 10048.
+    """
+
     def __init__(self, host, context, timeout=60):
         self.base = host if host.startswith('http') else f'https://{host}'
         self.base = self.base.rstrip('/')
         self.context, self.timeout, self.token = context, timeout, None
+        self.local, self.connections, self.opened = threading.local(), [], 0
 
-    def call(self, method, path, body=None, accept='application/json', content_type='application/json'):
+    def connection(self):
+        conn = getattr(self.local, 'conn', None)
+        if conn is None:
+            parts = urllib.parse.urlsplit(self.base)
+            kind = http.client.HTTPSConnection if parts.scheme == 'https' else http.client.HTTPConnection
+            more = {'context': self.context} if parts.scheme == 'https' else {}
+            # The proxy from HTTPS_PROXY or the system settings, as urllib would use it.
+            proxy = None if urllib.request.proxy_bypass(parts.hostname) else urllib.request.getproxies().get(parts.scheme)
+            if proxy:
+                via = urllib.parse.urlsplit(proxy if '//' in proxy else '//' + proxy)
+                login = {}
+                if via.username:
+                    secret = f'{urllib.parse.unquote(via.username)}:{urllib.parse.unquote(via.password or "")}'
+                    login = {'Proxy-Authorization': 'Basic ' + base64.b64encode(secret.encode()).decode()}
+                conn = kind(via.hostname, via.port, timeout=self.timeout, **more)
+                conn.set_tunnel(parts.hostname, parts.port, headers=login)
+            else:
+                conn = kind(parts.netloc, timeout=self.timeout, **more)
+            self.local.conn = conn
+            self.connections.append(conn)
+        return conn
+
+    def close(self):
+        for conn in self.connections:
+            conn.close()
+
+    def call(self, method, path, body=None, accept='application/json', content_type='application/json', again=None):
+        """again: send the request again if the connection fails. By default only for GET, which changes nothing."""
+        again = method == 'GET' if again is None else again
         headers = {'Accept': accept}
         if self.token:
             headers['Authorization'] = f'Bearer {self.token}'
@@ -313,15 +351,28 @@ class Vidm:
         if body is not None:
             data = json.dumps(body).encode()
             headers['Content-Type'] = content_type
-        request = urllib.request.Request(self.base + path, data=data, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout, context=self.context) as response:
+        conn = self.connection()
+        if not again:
+            # This request is sent once only. An open connection may have been closed by vIDM in the meantime,
+            # and the request would then fail, so it gets a new one.
+            conn.close()
+        tries = TRIES if again else 1
+        for attempt in range(tries):
+            try:
+                if conn.sock is None:
+                    self.opened += 1
+                conn.request(method, urllib.parse.urlsplit(self.base).path + path, body=data, headers=headers)
+                response = conn.getresponse()
+                status, reason = response.status, response.reason
                 text = response.read().decode('utf-8', errors='replace')
-        except urllib.error.HTTPError as err:
-            detail = err.read().decode('utf-8', errors='replace')[:500]
-            raise Problem(f'{method} {path} failed: HTTP {err.code} {err.reason}\n{detail}') from None
-        except (urllib.error.URLError, OSError) as err:
-            raise Problem(f'{method} {path} failed: {getattr(err, "reason", err)}') from None
+                break
+            except (http.client.HTTPException, OSError) as err:
+                conn.close()  # the next request on it opens it again
+                if attempt + 1 == tries:
+                    raise Problem(f'{method} {path} failed: {err}') from None
+                time.sleep(5 * attempt)
+        if not 200 <= status < 300:
+            raise Problem(f'{method} {path} failed: HTTP {status} {reason}\n{text[:500]}')
         try:
             return json.loads(text) if text.strip() else {}
         except ValueError:
@@ -351,7 +402,8 @@ class Vidm:
     def search(self, directory, base, name):
         query = urllib.parse.urlencode({'groupName': name})
         return self.call('POST', f'{API}/{directory}/directorygroups?{query}', {'searchDns': [base]},
-                         accept='application/json, */*', content_type=MEDIA + 'ops.groupquery+json')
+                         accept='application/json, */*', content_type=MEDIA + 'ops.groupquery+json',
+                         again=True)  # a search changes nothing
 
     def sync_running(self, directory):
         status = self.call('GET', f'{API}/{directory}/syncprofile/sync', accept=MEDIA + 'directory.sync.status+json')
@@ -503,6 +555,13 @@ def run(args):
     out = Path(args.out)
     stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
     vidm = Vidm(args.host, context)
+    try:
+        return work(args, vidm, out, stamp)
+    finally:
+        vidm.close()
+
+
+def work(args, vidm, out, stamp):
     vidm.login(args.username, os.environ.get('VIDM_PASSWORD') or getpass.getpass(f'Password for {args.username}: '))
     if args.check:
         print(f'Login OK: {args.username} on {vidm.base}')
@@ -538,8 +597,10 @@ def run(args):
     target = find_target(info, args.base_dn, args.ou)
     searcher = Searcher(vidm, directory, target, out / f'dump-{stamp}' if args.dump else None)
     started = time.monotonic()
+    opened = vidm.opened
     searcher.prefetch(wanted, args.workers)
-    print(f'Searched for {len(wanted)} names in {time.monotonic() - started:.0f} seconds.')
+    print(f'Searched for {len(wanted)} names in {time.monotonic() - started:.0f} seconds, '
+          f'over {vidm.opened - opened} new connections.')
     result = plan(info, target, wanted, searcher)
     warnings, sync_note, applied = list(searcher.warnings), None, False
     doubts = incomplete(info)

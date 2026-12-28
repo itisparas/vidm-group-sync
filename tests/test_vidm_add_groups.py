@@ -183,6 +183,11 @@ class Remove(unittest.TestCase):
 
 class FakeVidm(BaseHTTPRequestHandler):
     state = None
+    protocol_version = 'HTTP/1.1'  # keeps connections open, as vIDM does
+
+    def setup(self):
+        super().setup()
+        self.state['connections'] += 1
 
     def log_message(self, *args):
         pass
@@ -217,6 +222,10 @@ class FakeVidm(BaseHTTPRequestHandler):
         if self.path.endswith('/auth/system/login'):
             return self.reply({'sessionToken': 'tok'} if body.get('password') == 'pw' else {}, 200)
         if '/d1/directorygroups' in self.path:
+            if state['drops'] > 0:  # the connection breaks before an answer is sent
+                state['drops'] -= 1
+                self.close_connection = True
+                return
             state['searches'] += 1
             term = self.path.split('groupName=')[-1].lower() if state['filter'] else ''
             term = term.replace('+', ' ').replace('%20', ' ')
@@ -242,7 +251,7 @@ class FakeVidm(BaseHTTPRequestHandler):
 class EndToEnd(unittest.TestCase):
     def setUp(self):
         self.state = {'profile': profile(), 'polls': 0, 'searches': 0, 'syncs': [], 'puts': 0, 'filter': True, 'lossy': False,
-                      'busy': False, 'ad': AD}
+                      'busy': False, 'ad': AD, 'connections': 0, 'drops': 0}
         FakeVidm.state = self.state
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), FakeVidm)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -315,12 +324,24 @@ class EndToEnd(unittest.TestCase):
     def test_searches_run_together_once_per_name(self):
         wanted = [f'ghost-{n}' for n in range(40)] + ['sec-new']
         for workers in ('1', '8'):
-            self.state['searches'] = 0
+            self.state['searches'] = self.state['connections'] = 0
             code, text = self.run_tool(*wanted, '--workers', workers)
             self.assertEqual(self.state['searches'], 41)
+            # One connection for each worker and one for the rest, not one for each search.
+            self.assertLessEqual(self.state['connections'], int(workers) + 1)
             self.assertIn('Would add: 1', text)
             self.assertIn('Not found: 40', text)
             self.assertIn('Searched for 41 names', text)
+
+    def test_search_is_sent_again_when_the_connection_breaks(self):
+        self.state['drops'] = 2
+        code, text = self.run_tool('sec-new', 'Sec-Other', '--workers', '1')
+        self.assertEqual((code, self.state['searches']), (0, 2), text)
+        self.assertIn('Would add: 2', text)
+        self.state['drops'] = 10  # more than it tries
+        code, text = self.run_tool('sec-new', '--workers', '1')
+        self.assertEqual(code, 2)
+        self.assertIn('directorygroups', text)
 
     def test_server_without_name_filter(self):
         self.state['filter'] = False
